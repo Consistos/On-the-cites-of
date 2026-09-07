@@ -312,7 +312,7 @@ async function getTitle(doi) {
     try {
         const encodedDoi = encodeURIComponent(doi.replace(/\s+/g, ''));
         const url = `https://api.crossref.org/works/${encodedDoi}?${emailParam}`;
-        const response = await rateLimiter.add(() => fetch(url));
+        const response = await crossrefFetch(url);
         const data = await response.json();
 
         if (response.ok) {
@@ -366,6 +366,113 @@ async function loadMoreCitations(doi, offset) {
     return await getCitingPubs(doi, offset);
 }
 
+// Crossref answers bursts of per-DOI requests with 429, and its 429 response
+// carries no CORS headers, so in the browser it surfaces as an opaque
+// "Failed to fetch". These helpers make one bulk request per chunk of DOIs and
+// back off when rate limited.
+const CROSSREF_CHUNK_SIZE = 40;
+const CROSSREF_SELECT = 'DOI,title,container-title,published,published-online,published-print,is-referenced-by-count';
+
+function backoffDelay(attempt) {
+    return Math.min(8000, 500 * Math.pow(2, attempt));
+}
+
+async function crossrefFetch(url, attempts = 4) {
+    let lastError = null;
+
+    for (let attempt = 0; attempt < attempts; attempt++) {
+        try {
+            const response = await rateLimiter.add(() => fetch(url));
+
+            if (response.status !== 429 && response.status !== 503) {
+                return response;
+            }
+
+            // Retry-After is in seconds; ignore implausibly long waits rather than
+            // stalling the page behind them.
+            const retryAfter = parseInt(response.headers.get('Retry-After') || '', 10);
+            const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 && retryAfter <= 10
+                ? retryAfter * 1000
+                : backoffDelay(attempt);
+            lastError = new Error(`Crossref returned status ${response.status}`);
+            console.warn(`Crossref rate limited (${response.status}), retrying in ${waitMs}ms`);
+            await new Promise(resolve => setTimeout(resolve, waitMs));
+        } catch (error) {
+            // A rate-limited response with no CORS headers lands here as a
+            // TypeError, so network failures are retried too.
+            lastError = error;
+            console.warn(`Crossref request failed (${error.message}), retrying`);
+            await new Promise(resolve => setTimeout(resolve, backoffDelay(attempt)));
+        }
+    }
+
+    throw lastError || new Error('Crossref request failed');
+}
+
+function parseCrossrefWork(item) {
+    return {
+        title: item?.title?.[0] || "Unknown Title",
+        journal: item?.['container-title']?.[0] || null,
+        publishedDate: item?.published?.['date-parts']?.[0]?.[0]?.toString() ||
+            item?.['published-online']?.['date-parts']?.[0]?.[0]?.toString() ||
+            item?.['published-print']?.['date-parts']?.[0]?.[0]?.toString() ||
+            null,
+        citationCount: item?.['is-referenced-by-count'] || 0
+    };
+}
+
+// Fetches many DOIs with one request per chunk instead of one request per DOI.
+// Returns a Map keyed by lower-cased DOI, because Crossref echoes DOIs back in
+// its own casing. DOIs it doesn't know are simply absent from the Map.
+async function fetchCrossrefWorks(dois) {
+    const works = new Map();
+
+    // A comma inside a DOI would split the filter into bogus clauses.
+    const queryable = dois
+        .map(doi => doi.replace(/\s+/g, ''))
+        .filter(doi => doi && !doi.includes(','));
+
+    for (let i = 0; i < queryable.length; i += CROSSREF_CHUNK_SIZE) {
+        const chunk = queryable.slice(i, i + CROSSREF_CHUNK_SIZE);
+        const filter = chunk.map(doi => `doi:${doi}`).join(',');
+        const url = `https://api.crossref.org/works?filter=${encodeURIComponent(filter)}` +
+            `&rows=${chunk.length}&select=${encodeURIComponent(CROSSREF_SELECT)}&${emailParam}`;
+
+        try {
+            const response = await crossrefFetch(url);
+
+            if (!response.ok) {
+                console.warn(`Crossref bulk request returned status ${response.status}`);
+                continue;
+            }
+
+            const data = await response.json();
+            for (const item of data?.message?.items || []) {
+                if (item?.DOI) {
+                    works.set(item.DOI.toLowerCase(), parseCrossrefWork(item));
+                }
+            }
+        } catch (error) {
+            console.error('Crossref bulk request failed:', error);
+        }
+    }
+
+    return works;
+}
+
+// A Crossref record carries metadata and citation count together, so cache both
+// whenever one of them is fetched.
+function cacheCrossrefWork(doi, work) {
+    const existingData = getCachedData(doi) || {};
+    setCachedData(doi, {
+        ...existingData,
+        title: work.title,
+        journal: work.journal,
+        publishedDate: work.publishedDate
+    });
+    setCachedData(`citationCount_${doi}`, work.citationCount);
+}
+
 // Batch request function for Crossref metadata
 async function batchGetMetadata(dois) {
     if (!dois || dois.length === 0) return {};
@@ -388,47 +495,25 @@ async function batchGetMetadata(dois) {
     
     if (uncachedDois.length === 0) return results;
     
-    // Process uncached DOIs concurrently with rate limiting
-    const metadataPromises = uncachedDois.map(async (doi) => {
-        try {
-            const encodedDoi = encodeURIComponent(doi.replace(/\s+/g, ''));
-            const url = `https://api.crossref.org/works/${encodedDoi}?${emailParam}`;
-            
-            const response = await rateLimiter.add(() => fetch(url));
-            const data = await response.json();
-            
-            if (response.ok && data.message) {
-                const item = data.message;
-                const title = item?.title?.[0] || "Unknown Title";
-                const journal = item?.['container-title']?.[0] || null;
-                const publishedDate = item?.published?.['date-parts']?.[0]?.[0]?.toString() || 
-                                    item?.['published-online']?.['date-parts']?.[0]?.[0]?.toString() ||
-                                    item?.['published-print']?.['date-parts']?.[0]?.[0]?.toString() ||
-                                    null;
-                
-                const metadata = { title, journal, publishedDate };
-                
-                // Update cache
-                const existingData = getCachedData(doi) || {};
-                setCachedData(doi, { ...existingData, ...metadata });
-                
-                return { doi, metadata };
-            }
-            
-            return { doi, metadata: { title: "Unknown Title", journal: null, publishedDate: null } };
-        } catch (error) {
-            console.error(`Error fetching metadata for ${doi}:`, error);
-            return { doi, metadata: { title: "Unknown Title", journal: null, publishedDate: null } };
+    // One bulk request per chunk of DOIs, rather than one request per DOI
+    const works = await fetchCrossrefWorks(uncachedDois);
+
+    uncachedDois.forEach(doi => {
+        const work = works.get(doi.replace(/\s+/g, '').toLowerCase());
+
+        if (!work) {
+            results[doi] = { title: "Unknown Title", journal: null, publishedDate: null };
+            return;
         }
+
+        cacheCrossrefWork(doi, work);
+        results[doi] = {
+            title: work.title,
+            journal: work.journal,
+            publishedDate: work.publishedDate
+        };
     });
-    
-    const metadataResults = await Promise.all(metadataPromises);
-    
-    // Merge results
-    metadataResults.forEach(({ doi, metadata }) => {
-        results[doi] = metadata;
-    });
-    
+
     return results;
 }
 
@@ -451,45 +536,23 @@ async function batchGetCitationCounts(dois) {
     
     if (uncachedDois.length === 0) return results;
     
-    // Process uncached DOIs concurrently with rate limiting
-    const citationCountPromises = uncachedDois.map(async (doi) => {
-        try {
-            const encodedDoi = encodeURIComponent(doi.replace(/\s+/g, ''));
-            const url = `https://api.crossref.org/works/${encodedDoi}?${emailParam}`;
-            
-            const response = await rateLimiter.add(() => fetch(url));
-            const data = await response.json();
-            
-            if (response.ok && data.message) {
-                const count = data.message?.['is-referenced-by-count'] || 0;
-                
-                // Cache the result
-                const cacheKey = `citationCount_${doi}`;
-                setCachedData(cacheKey, count);
-                
-                return { doi, count };
-            }
-            
-            // Cache 0 for failed requests
-            const cacheKey = `citationCount_${doi}`;
-            setCachedData(cacheKey, 0);
-            return { doi, count: 0 };
-        } catch (error) {
-            console.error(`Error fetching citation count for ${doi}:`, error);
-            // Cache 0 for errors
-            const cacheKey = `citationCount_${doi}`;
-            setCachedData(cacheKey, 0);
-            return { doi, count: 0 };
+    // One bulk request per chunk of DOIs, rather than one request per DOI
+    const works = await fetchCrossrefWorks(uncachedDois);
+
+    uncachedDois.forEach(doi => {
+        const work = works.get(doi.replace(/\s+/g, '').toLowerCase());
+
+        if (!work) {
+            // Cache 0 for DOIs Crossref doesn't know, to avoid asking again
+            setCachedData(`citationCount_${doi}`, 0);
+            results[doi] = 0;
+            return;
         }
+
+        cacheCrossrefWork(doi, work);
+        results[doi] = work.citationCount;
     });
-    
-    const citationCountResults = await Promise.all(citationCountPromises);
-    
-    // Merge results
-    citationCountResults.forEach(({ doi, count }) => {
-        results[doi] = count;
-    });
-    
+
     return results;
 }
 
@@ -536,7 +599,7 @@ async function getPublicationMetadata(doi) {
     try {
         const encodedDoi = encodeURIComponent(doi.replace(/\s+/g, ''));
         const url = `https://api.crossref.org/works/${encodedDoi}?${emailParam}`;
-        const response = await rateLimiter.add(() => fetch(url));
+        const response = await crossrefFetch(url);
         const data = await response.json();
 
         if (response.ok) {
