@@ -81,58 +81,60 @@ async function getCitingPubs(doi, offset = 0, limit = 20) {
     }
 
     try {
-        // Using a CORS proxy to bypass browser restrictions for OpenCitations API
-        const targetUrl = `https://opencitations.net/index/coci/api/v1/citations/${encodeURIComponent(doi)}`;
-        
-        // Try multiple CORS proxies with fallback (ordered by reliability)
-        const corsProxies = [
-            'https://api.codetabs.com/v1/proxy?quest=',
-            'https://api.allorigins.win/raw?url=',
-            'https://corsproxy.io/?'
+        // OpenCitations serves Access-Control-Allow-Origin: *, so it can be fetched
+        // directly from the browser. The public CORS proxies are kept only as a
+        // fallback for the days OpenCitations itself is unreachable.
+        const targetUrl = `https://api.opencitations.net/index/v1/citations/${encodeURIComponent(doi)}`;
+
+        // Direct request first, then CORS proxies (ordered by reliability)
+        const sources = [
+            { label: 'OpenCitations (direct)', url: targetUrl },
+            { label: 'codetabs proxy', url: `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(targetUrl)}` },
+            { label: 'allorigins proxy', url: `https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}` },
+            { label: 'corsproxy.io', url: `https://corsproxy.io/?${encodeURIComponent(targetUrl)}` }
         ];
-        
+
         let response = null;
         let responseText = null;
         let lastError = null;
-        
-        for (const proxyBase of corsProxies) {
+
+        for (const { label, url } of sources) {
             try {
-                const proxiedUrl = `${proxyBase}${encodeURIComponent(targetUrl)}`;
-                response = await rateLimiter.add(() => fetch(proxiedUrl));
-                
+                response = await rateLimiter.add(() => fetch(url));
+
                 if (!response.ok) {
-                    lastError = new Error(`Proxy returned status ${response.status}`);
-                    console.warn(`CORS proxy ${proxyBase} returned status ${response.status}`);
-                    continue; // Try next proxy
+                    lastError = new Error(`${label} returned status ${response.status}`);
+                    console.warn(`${label} returned status ${response.status}`);
+                    continue; // Try next source
                 }
-                
+
                 // Try to get the response text
                 responseText = await response.text();
-                
+
                 // Validate it's actually JSON before accepting it
                 try {
                     JSON.parse(responseText);
-                    console.log(`Successfully fetched via proxy: ${proxyBase}`);
+                    console.log(`Successfully fetched via ${label}`);
                     break; // Success with valid JSON, exit loop
                 } catch (jsonError) {
-                    console.warn(`CORS proxy ${proxyBase} returned non-JSON data, trying next proxy`);
+                    console.warn(`${label} returned non-JSON data, trying next source`);
                     lastError = new Error('Invalid JSON response');
                     response = null;
                     responseText = null;
-                    continue; // Try next proxy
+                    continue; // Try next source
                 }
             } catch (error) {
                 lastError = error;
-                console.warn(`CORS proxy ${proxyBase} failed:`, error.message);
-                continue; // Try next proxy
+                console.warn(`${label} failed:`, error.message);
+                continue; // Try next source
             }
         }
-        
+
         if (!response || !response.ok || !responseText) {
-            console.error(`All CORS proxies failed for DOI ${doi}`);
-            const errorMessage = lastError ? 
-                `All CORS proxy services failed. Last error: ${lastError.message}` :
-                `Failed to fetch data from OpenCitations. All proxy services are unavailable.`;
+            console.error(`All citation sources failed for DOI ${doi}`);
+            const errorMessage = lastError ?
+                `Could not reach OpenCitations (direct request and all CORS proxy fallbacks failed). Last error: ${lastError.message}` :
+                `Failed to fetch data from OpenCitations. The service is unavailable.`;
 
             return {
                 status: 'API_ERROR',
@@ -179,10 +181,15 @@ async function getCitingPubs(doi, offset = 0, limit = 20) {
         console.log(`getCitingPubs: Fetched citations from OpenCitations API for DOI: ${doi}, Status: ${response.status}, Count: ${data.length}`);
         if (data.length > 0) {
             // Transform the data to use the citing DOI as our reference
-            const transformedData = data.map(citation => ({
-                ...citation,
-                citing: citation.citing.split(' ').find(id => id.startsWith('doi:'))?.substring(4) || citation.citing
-            }));
+            const transformedData = data
+                .map(citation => ({
+                    ...citation,
+                    citing: citation.citing.split(' ').find(id => id.startsWith('doi:'))?.substring(4) || citation.citing
+                }))
+                // OpenCitations sometimes returns records with an empty `citing` field.
+                // Left in, they match across every paper and show up as blank rows in
+                // the common-citations intersection.
+                .filter(citation => citation.citing && citation.citing.trim() !== '');
 
             // Cache the full transformed dataset
             if (title && title !== "Unknown Title") {
@@ -253,7 +260,7 @@ async function getCitingPubs(doi, offset = 0, limit = 20) {
         let errorMessage = 'Failed to connect to OpenCitations API. Please try again later.';
 
         if (error.message.includes('NetworkError') || error.message.includes('CORS')) {
-            errorMessage = 'CORS proxy service is experiencing issues. This is a temporary problem with the proxy service. Please try again in a few minutes.';
+            errorMessage = 'The OpenCitations API could not be reached from your browser. This is usually a temporary network or service problem. Please try again in a few minutes.';
         }
 
         return {
